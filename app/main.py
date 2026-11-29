@@ -2,15 +2,36 @@
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from contextlib import asynccontextmanager
 
+import anyio
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 
-from .models import ReportRequest, SubmitRequest
-from .queue import MergeConflict, MergeQueue, QueueError
+from . import gitops
+from .models import BundleRequest, ReportRequest, SubmitRequest
+from .queue import BundleRejected, MergeConflict, MergeQueue, QueueError
 
 
 _STATE_DISABLE_VALUES = {"", "off", "none", "false", "disabled"}
+
+_BUNDLE_CHUNK_SIZE = 256 * 1024
+
+
+async def _stream_and_cleanup(path: str, workdir: str):
+    """Yield the bundle file, then remove the temporary packaging directory —
+    on completion, on error, and when the client disconnects mid-download."""
+    try:
+        async with await anyio.open_file(path, "rb") as fh:
+            while True:
+                chunk = await fh.read(_BUNDLE_CHUNK_SIZE)
+                if not chunk:
+                    break
+                yield chunk
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _resolve_state_path(param: str | None) -> str | None:
@@ -58,6 +79,7 @@ def create_app(
                 "queue": "GET /queue",
                 "ci_jobs": "GET /ci/jobs",
                 "ci_report": "POST /ci/report",
+                "ci_bundle": "POST /ci/bundle",
                 "cancel": "DELETE /queue/{item_id}",
                 "rebuild": "POST /admin/rebuild",
             },
@@ -91,6 +113,44 @@ def create_app(
     async def ci_report(req: ReportRequest):
         """Report the test result for one (item, candidate) pair."""
         return await mq.report(req.item_id, req.candidate, req.success, req.detail)
+
+    @app.post("/ci/bundle")
+    async def ci_bundle(req: BundleRequest):
+        """Incremental git bundle of the requested candidates, for CI workers
+        that cannot pull from this repository directly.
+
+        The bundle names each candidate `refs/merge-queue/<id>` and contains
+        only the objects missing from `req.baseline`, so a worker holding
+        just the baseline and its full history can fetch from it. The batch
+        is validated and snapshotted atomically; packaging and download run
+        outside the queue lock, so enqueue/cancel/report proceed meanwhile.
+        """
+        try:
+            refs = await mq.plan_bundle(
+                req.baseline, [(i.id, i.candidate) for i in req.items]
+            )
+        except BundleRejected as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error": "bundle_rejected", "problems": exc.problems},
+            ) from exc
+        workdir = tempfile.mkdtemp(prefix="merge-queue-bundle-")
+        try:
+            bundle_path = await gitops.create_bundle(mq.repo, req.baseline, refs, workdir)
+        except gitops.GitError as exc:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise HTTPException(
+                status_code=500,
+                detail={"error": "bundle_failed", "message": str(exc)},
+            ) from exc
+        return StreamingResponse(
+            _stream_and_cleanup(bundle_path, workdir),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": 'attachment; filename="candidates.bundle"',
+                "Content-Length": str(os.path.getsize(bundle_path)),
+            },
+        )
 
     @app.delete("/queue/{item_id}")
     async def cancel(item_id: int):

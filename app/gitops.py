@@ -118,3 +118,31 @@ async def delete_ref(repo: str, ref: str) -> None:
 async def list_refs(repo: str, prefix: str) -> list[str]:
     out = await git(repo, "for-each-ref", "--format=%(refname)", prefix)
     return [line for line in out.splitlines() if line]
+
+
+async def create_bundle(repo: str, baseline: str, refs: dict[str, str], workdir: str) -> str:
+    """Pack `refs` (ref name -> commit SHA) into an incremental git bundle
+    inside `workdir` and return the bundle path.
+
+    The bundle carries only the objects missing from `baseline` (recorded
+    as a prerequisite), so a repository holding just the baseline and its
+    full history can fetch every ref from it.
+
+    Packaging happens in a scratch bare repository with the real object
+    store wired in through `objects/info/alternates`: the live repository
+    is never mutated, and concurrent queue operations (enqueue / cancel /
+    report / rebuild) proceed unaffected. `workdir` and everything in it
+    is left for the caller to clean up.
+    """
+    git_dir = await git(repo, "rev-parse", "--absolute-git-dir")
+    scratch = os.path.join(workdir, "repo.git")
+    await git(repo, "init", "-q", "--bare", "-b", "main", scratch)
+    info_dir = os.path.join(scratch, "objects", "info")
+    os.makedirs(info_dir, exist_ok=True)
+    with open(os.path.join(info_dir, "alternates"), "w", encoding="utf-8") as fh:
+        fh.write(os.path.join(git_dir, "objects") + "\n")
+    for name, sha in refs.items():
+        await git(scratch, "update-ref", name, sha)
+    bundle_path = os.path.join(workdir, "candidates.bundle")
+    await git(scratch, "bundle", "create", bundle_path, *refs, "--not", baseline)
+    return bundle_path

@@ -45,6 +45,24 @@ CAND2=$(echo "$ITEM2" | json_get "['candidate']")
 step "CI polls pending jobs (both are testable right now)"
 curl -s "$BASE/ci/jobs" | python3 -m json.tool
 
+step "offline CI worker downloads a candidate bundle"
+BASE_SHA=$(git_repo rev-parse main)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+# a worker repo holding only the baseline and its full history
+if [[ -n "${REPO_PATH:-}" ]]; then
+  git clone -q --no-local "$REPO_PATH" "$WORK/worker"
+else
+  docker compose cp merge-queue:/repo "$WORK/repo-src" >/dev/null
+  git clone -q --no-local "$WORK/repo-src" "$WORK/worker"
+fi
+curl -s -X POST "$BASE/ci/bundle" -H 'content-type: application/json' \
+  -d "{\"baseline\": \"$BASE_SHA\", \"items\": [{\"id\": $ID1, \"candidate\": \"$CAND1\"}, {\"id\": $ID2, \"candidate\": \"$CAND2\"}]}" \
+  -o "$WORK/candidates.bundle"
+git -C "$WORK/worker" bundle verify "$WORK/candidates.bundle"
+git -C "$WORK/worker" fetch -q "$WORK/candidates.bundle" 'refs/merge-queue/*:refs/merge-queue/*'
+git -C "$WORK/worker" for-each-ref --format='%(refname) -> %(objectname:short)' refs/merge-queue/
+
 step "CI reports success for the LATER item first -> nothing merges yet"
 curl -s -X POST "$BASE/ci/report" -H 'content-type: application/json' \
   -d "{\"item_id\": $ID2, \"candidate\": \"$CAND2\", \"success\": true}" | python3 -m json.tool

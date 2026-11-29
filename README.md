@@ -41,7 +41,7 @@ services:
 
 ```bash
 pip install -r requirements-dev.txt
-python -m pytest                              # 14 个端到端测试
+python -m pytest                              # 30 个端到端测试
 REPO_PATH=/path/to/repo MAIN_BRANCH=main \
   uvicorn app.main:app --reload --port 8000
 ```
@@ -53,6 +53,7 @@ REPO_PATH=/path/to/repo MAIN_BRANCH=main \
 | `POST` | `/queue` | 开发者提交 `{"sha": "<commit>"}` 入队；返回 `{id, candidate, base, ...}`。合并冲突 → `409`（附冲突文件列表），已合入/重复 → `409`，未知提交 → `404` |
 | `GET` | `/ci/jobs` | CI 轮询：所有待测项及其候选 SHA（顺序无关，均可送测） |
 | `POST` | `/ci/report` | CI 按两者回报：`{"item_id", "candidate", "success", "detail?"}`。`applied:false` 表示未知项或过期候选（迟到回报），可安全重试 |
+| `POST` | `/ci/bundle` | CI 工作机离线拉取：提交 `{"baseline", "items": [{"id", "candidate"}]}`，返回增量 git bundle（详见下文） |
 | `GET` | `/queue` | 当前主分支、队列项（含位置/状态/代数）与最近历史 |
 | `DELETE` | `/queue/{id}` | 取消队列项，后续候选自动重建 |
 | `POST` | `/admin/rebuild` | 主分支被外部推送移动后，把整个队列重建到当前主分支上 |
@@ -77,6 +78,39 @@ curl -X POST localhost:8000/ci/report -H 'content-type: application/json' \
 # => {"applied": true, "promoted": [1], "main": "cafe…"}
 ```
 
+### 离线 CI：候选 bundle 下载
+
+无法直接访问服务端仓库的 CI 工作机，可以用 `POST /ci/bundle` 把待测候选打成
+标准 **git bundle** 下载。工作机只需一个包含基线及其完整历史的仓库即可导入。
+
+```bash
+# 工作机已有的主分支基线 + 本次要测的 (队列项 id, 候选 SHA)
+curl -X POST localhost:8000/ci/bundle -H 'content-type: application/json' \
+     -d '{"baseline": "<main-sha>",
+          "items": [{"id": 1, "candidate": "cafe…"},
+                    {"id": 2, "candidate": "babe…"}]}' \
+     -o candidates.bundle
+
+git bundle verify candidates.bundle      # 校验：前提对象（基线）在本地
+git fetch candidates.bundle 'refs/merge-queue/*:refs/merge-queue/*'
+git log --oneline refs/merge-queue/1     # 开始测试
+```
+
+语义：
+
+- **整批校验**：受理时每个队列项都必须处于待测（`queued`）状态、候选 SHA 与队列
+  当前值一致、且基线是每个候选的祖先（但不能已包含候选）。任一项不符 → `409`
+  拒绝整批，响应的 `detail.problems` 逐项列出原因。
+- **增量传输**：bundle 以基线为前提对象（prerequisite），只携带相对基线缺少的
+  Git 对象；包内引用按队列项编号命名为 `refs/merge-queue/<id>`，与服务端发布的
+  候选引用同名。
+- **受理时快照**：包里的候选以受理时刻为准——即使选中项随后被取消或重建，已发出
+  的 bundle 内容不变。制包与下载不持有队列锁，入队、取消、CI 回报照常处理。
+- **资源清理**：制包在临时目录中的暂存仓库（经 `objects/info/alternates` 复用主仓
+  对象库，不改主仓）里进行；制包失败 → 清理并返回 `500`；下载完成或中断后临时
+  目录都会被删除。
+
+
 ## 配置（环境变量）
 
 | 变量 | 默认值 | 说明 |
@@ -90,7 +124,8 @@ curl -X POST localhost:8000/ci/report -H 'content-type: application/json' \
 
 - **并发**：所有状态变更都在单个 `asyncio.Lock` 内串行执行；git 调用走
   `asyncio` 子进程，不阻塞事件循环。主分支推进用 `git update-ref <new> <old>`
-  做 compare-and-swap，与外部推送竞争时安全失败。
+  做 compare-and-swap，与外部推送竞争时安全失败。`/ci/bundle` 只在锁内做校验并
+  快照候选，制包（只读对象库）与流式下载都在锁外进行，不阻塞队列操作。
 - **确定性候选**：候选提交的作者/提交时间固定为入队时刻，message 只含队列项 id
   与源 SHA——队列未变时重启服务会重建出**相同**的候选 SHA，CI 在途测试不会白费。
 - **持久化**：活跃队列（id、SHA、代数、入队时间）写入 `STATE_PATH`，重启后重建
@@ -102,9 +137,9 @@ curl -X POST localhost:8000/ci/report -H 'content-type: application/json' \
 
 ```
 app/
-  main.py    # FastAPI 路由
-  queue.py   # 合并队列状态机（候选计算、晋升、失败重建）
-  gitops.py  # git 子进程封装（merge-tree / commit-tree / update-ref）
+  main.py    # FastAPI 路由（含 /ci/bundle 流式下载与临时资源清理）
+  queue.py   # 合并队列状态机（候选计算、晋升、失败重建、bundle 受理校验）
+  gitops.py  # git 子进程封装（merge-tree / commit-tree / update-ref / bundle）
   models.py  # 请求模型
 tests/       # 端到端测试（pytest + TestClient + 临时 git 仓库）
 scripts/     # seed-repo.sh（compose 演示仓库初始化）、demo.sh（全流程演示）

@@ -60,6 +60,22 @@ class MergeConflict(QueueError):
         )
 
 
+class BundleRejected(QueueError):
+    """A /ci/bundle request failed validation; the whole batch is refused."""
+
+    status_code = 409
+
+    def __init__(self, problems: list[dict]):
+        self.problems = problems
+        super().__init__(
+            "; ".join(
+                (f"item {p['item_id']}: " if p.get("item_id") is not None else "")
+                + p["reason"]
+                for p in problems
+            )
+        )
+
+
 @dataclass
 class Item:
     id: int
@@ -329,6 +345,77 @@ class MergeQueue:
                 "removed": item.id,
                 "rebuilt": [self._brief(i) for i in rebuilt],
                 "conflicted": [self._brief(i) for i in conflicted],
+            }
+
+    async def plan_bundle(
+        self, baseline: str, requested: list[tuple[int, str]]
+    ) -> dict[str, str]:
+        """Validate a CI bundle request and snapshot the accepted candidates.
+
+        Every requested item must be pending test with a candidate matching
+        the queue, and `baseline` must be an ancestor of — but not already
+        contain — every candidate. Any violation rejects the whole batch.
+
+        Returns {bundle ref name: candidate SHA} as accepted *right now*;
+        later cancellations or rebuilds do not affect the snapshot.
+        """
+        async with self.lock:
+            problems: list[dict] = []
+            base = await gitops.resolve_commit(self.repo, baseline)
+            if base is None:
+                problems.append(
+                    {"item_id": None, "reason": f"unknown baseline commit: {baseline}"}
+                )
+            seen: set[int] = set()
+            accepted: list[tuple[int, str]] = []
+            for item_id, candidate in requested:
+                if item_id in seen:
+                    problems.append({"item_id": item_id, "reason": "duplicate item id"})
+                    continue
+                seen.add(item_id)
+                item = next((i for i in self.items if i.id == item_id), None)
+                if item is None:
+                    problems.append({"item_id": item_id, "reason": "item is not active"})
+                    continue
+                if item.status != QUEUED:
+                    problems.append(
+                        {
+                            "item_id": item_id,
+                            "reason": f"item is not pending test (status: {item.status})",
+                        }
+                    )
+                    continue
+                if item.candidate != candidate:
+                    problems.append(
+                        {
+                            "item_id": item_id,
+                            "reason": "candidate does not match the queue",
+                            "current_candidate": item.candidate,
+                        }
+                    )
+                    continue
+                accepted.append((item_id, candidate))
+            if base is not None:
+                for item_id, candidate in accepted:
+                    if not await gitops.is_ancestor(self.repo, base, candidate):
+                        problems.append(
+                            {
+                                "item_id": item_id,
+                                "reason": "baseline is not an ancestor of the candidate",
+                            }
+                        )
+                    elif await gitops.is_ancestor(self.repo, candidate, base):
+                        problems.append(
+                            {
+                                "item_id": item_id,
+                                "reason": "candidate is already contained in the baseline",
+                            }
+                        )
+            if problems:
+                raise BundleRejected(problems)
+            return {
+                f"refs/merge-queue/{item_id}": candidate
+                for item_id, candidate in accepted
             }
 
     async def rebuild_all(self) -> dict:
